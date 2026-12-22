@@ -683,6 +683,7 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
     // First pass: the declarations (temps, where inputs, outputs and constant buffers end), the program's soundness, the
     // position's writes and the instance's reads.
     uint32_t temps = 0;
+    bool instanceDeclared = false;  // a shader can list SV_InstanceID in its signature and never declare it (unused)
     size_t tempsAt = 0, lastInputDcl = 0, lastOutputDcl = 0, lastCbDcl = 0, firstInstruction = 0, globalFlagsEnd = 2;
     for (size_t i = 2; i < length;) {
         const uint32_t n = length_of(tokens + i, length - i);
@@ -703,8 +704,10 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
         } else if (op == kOpDclInput || op == kOpDclInputSgv || op == kOpDclInputSiv) {
             lastInputDcl = i + n;
             Operand o;
-            if (read_operand(tokens + i + 1, n - 1, o) && o.type == kInput && o.index0Immediate)
+            if (read_operand(tokens + i + 1, n - 1, o) && o.type == kInput && o.index0Immediate) {
                 nextIn = std::max(nextIn, o.index0 + 1);
+                instanceDeclared |= r.hadInstance && op == kOpDclInputSgv && o.index0 == r.instanceRegister;
+            }
         } else if (op == kOpDclOutput || op == kOpDclOutputSiv || op == kOpDclOutputSgv) {
             lastOutputDcl = i + n;
             Operand o;
@@ -783,7 +786,7 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
 
     // The new declarations.
     std::vector<uint32_t> inputDcl;
-    if (!r.hadInstance)  // dcl_input_sgv v<i>.x, instance_id
+    if (!instanceDeclared)  // dcl_input_sgv v<i>.x, instance_id (AMD's driver crashes on a read of an undeclared one)
         inputDcl = {instruction(kOpDclInputSgv, 4), operand(2, 0, 0x1, kInput, 1), r.instanceRegister, kNameInstanceId};
     // dcl_output_siv o<vp>.x, viewport_array_index
     const std::vector<uint32_t> outputDcl = {instruction(kOpDclOutputSiv, 4), operand(2, 0, 0x1, kOutput, 1),
@@ -917,6 +920,9 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
     outputs.push_back({kViewportIndexSemantic, 0, kNameViewportArrayIndex, kComponentUint32, r.viewportRegister, 0x1, 0xe});
     if (!r.hadInstance)
         inputs.push_back({kInstanceIdSemantic, 0, kNameInstanceId, kComponentUint32, r.instanceRegister, 0x1, 0x1});
+    else if (!instanceDeclared)
+        for (Element& el : inputs)
+            if (el.systemValue == kNameInstanceId) el.neverWritten = el.mask;  // an input's: the components read
     chunks[programAt].data.assign(reinterpret_cast<const uint8_t*>(out.data()),
                                   reinterpret_cast<const uint8_t*>(out.data()) + out.size() * 4);
     chunks[outputsAt].data = write_signature(outputs);
