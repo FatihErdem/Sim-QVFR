@@ -36,7 +36,7 @@ namespace {
 // frames (report_pacing keeps them before it resets), and when the window began (the menu open in it drops it).
 SessionStint stint;
 std::vector<float> stintIntervals;
-uint64_t stintSlow = 0;
+uint64_t stintSlow = 0, stintNonScene = 0;
 int64_t stintWindowStart = 0;
 
 }  // namespace
@@ -88,6 +88,8 @@ XrDuration pacing_waited(XrDuration predicted) {
 }
 
 double report_pacing() {
+    stintNonScene = pacing.nonSceneFrames;
+    pacing.nonSceneFrames = 0;
     if (pacing.interval.empty())
         return 0;
     const auto at = [](std::vector<float> v, double p) {
@@ -414,10 +416,14 @@ void write_session_summary(double layerMs) {
     // The stint's numbers, not this window's: a window with the headset menu open in it (or the optimizer stepping)
     // is left out, and a settings change starts a new stint (live_reload's generation).
     const bool menuOpen = stintWindowStart == 0 || menu.visible || menu.hideAt >= stintWindowStart;
+    const bool exclude = menuOpen || stintNonScene > 0;
     stintWindowStart = qpc_now();
     stint_key_init();
-    stint.add(stintGeneration.load(std::memory_order_relaxed), menuOpen,
+    stint.add(stintGeneration.load(std::memory_order_relaxed), exclude,
               {&stintIntervals, summary.periodMs, stintSlow, summary.cpuMs, summary.gpuMs, summary.gpuBusy, summary.cores});
+    if (stintNonScene > 0)
+        logf("views4 stint: window skipped (%llu non-race frames: menu/loading)",
+             static_cast<unsigned long long>(stintNonScene));
     if (summary.fps <= 0 || !stint.known())
         return;  // nothing new for the record: the last stint's numbers stay
     const StintNumbers st = stint.numbers();

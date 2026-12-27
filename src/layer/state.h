@@ -869,6 +869,8 @@ struct Pacing {
     // Frames the runtime gave a period half again or more beyond the steady one, and the longest: this report
     // window's, and the whole session's (with all its frames).
     uint64_t slowFrames = 0, sessionSlowFrames = 0, sessionFrames = 0;
+    // Frames in this report window where QVFR had no focus views (game menus, loading screens).
+    uint64_t nonSceneFrames = 0;
     XrDuration slowestNs = 0;
 };
 

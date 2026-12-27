@@ -888,6 +888,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
     std::vector<std::vector<XrCompositionLayerProjectionView>> views;
     projections.reserve(info->layerCount);
     views.reserve(info->layerCount);
+    bool hasQvfrFrame = false;
     for (uint32_t i = 0; i < info->layerCount; ++i) {
         if (layers[i]->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION)
             continue;
@@ -904,6 +905,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                 // focus_layer (replay_focus_layer): the periphery out of ACE's own image (its live region, over the FOV it
                 // rendered), the focus views a layer of their own over it, each with the eye's pose and the box's FOV.
                 quad.v4Layered = false;
+                hasQvfrFrame = true;
                 for (uint32_t v = 0; v < 2; ++v) {
                     if (quad.layerPeripheryOwn)  // focus_layer_periphery_upscale: our enlarged copy
                         copy[v].subImage.swapchain = quad.upChain;
@@ -947,6 +949,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
             if (quad.v4Composed && proj->views[0].subImage.swapchain == quad.appChain) {
                 // The composed output (at its density's size), with ACE's own pose and FOV for each eye.
                 quad.v4Composed = false;
+                hasQvfrFrame = true;
                 quad.fgSubmitted = quad.fgLast;  // frame generation: this frame's image (framegen_d3d12/)
                 quad.fgSubmittedFrame = endFrames;
                 for (uint32_t v = 0; v < 2; ++v) {
@@ -1003,6 +1006,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
             }
             d3d11_compose_timer_end();
             if (composed) {
+                hasQvfrFrame = true;
                 // A quad view session (native_quad.cpp): the focus views are this layer's views 2-3, which the runtime
                 // composes itself (frames without them get copies of the eyes there, at the layer's bottom edge).
                 const bool quadViews = layered && nativeQuad.active;
@@ -1088,6 +1092,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
             d3d11_compose_timer_end();
         }
         if (composedColumns) {
+            hasQvfrFrame = true;
             projections.push_back(*proj);
             projections.back().views = copy.data();
             layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projections.back());
@@ -1128,11 +1133,14 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                 logf("views4: projection view %u submitted as rect=%d,%d %dx%d", v, rect.offset.x, rect.offset.y,
                      rect.extent.width, rect.extent.height);
         }
+        hasQvfrFrame = true;
         views4RectsLogged = true;
         projections.push_back(*proj);
         projections.back().views = copy.data();
         layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projections.back());
     }
+    if (!hasQvfrFrame)
+        ++pacing.nonSceneFrames;
     for (int b = helmetCount - 1; b >= 0; --b)  // over the scene, under the overlay and the menu
         layers.insert(layers.begin() + helmetAfter + 1, reinterpret_cast<const XrCompositionLayerBaseHeader*>(&helmetLayers[b]));
     // Inserted after the helmet's, so they land directly over the periphery, under them.
