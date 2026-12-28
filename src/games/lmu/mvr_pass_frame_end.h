@@ -124,6 +124,9 @@ void mvr_frame_end(unsigned long long frame) {
             hold(c.src, static_cast<ID3D11Resource*>(nullptr));
             c.dst = nullptr;
         }
+    if (g.liveOn)  // dash digits: the counts the GPU finished, the hold rule (engine/screen_changes.h)
+        g.screens.frame_end(g.carFrame);
+    live_decide();
     g.sceneRtvChecked = nullptr;  // is_scene_rtv's cache: a view's address may be another's after targets are remade
     g.blendLook = {};             // likewise the blend twin's and the depth state's
     g.depthLook = {};
@@ -385,6 +388,7 @@ void mvr_frame_end(unsigned long long frame) {
                       g.viewportReads == 0   ? "not hooked"
                       : g.viewportReads == 2 ? "only the game's exe given its own"
                                              : "every caller but Sim-QVFR given the game's own");
+        live_screens_line();
         if (s.clippedDraws || s.clipFailed)
             simqvfr::logf(
                 "lmu mvr: view clip: %llu overlay draws moved by the jitter scissored to each view's own "
