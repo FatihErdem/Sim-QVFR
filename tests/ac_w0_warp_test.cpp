@@ -49,6 +49,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -225,6 +226,10 @@ struct Game {
     ComPtr<ID3D11SamplerState> linear;
     ComPtr<ID3D11Texture2D> bright;
     ComPtr<ID3D11RenderTargetView> brightRtv;
+    // Custom Shaders Patch 0.3.2's half-size copy (the windscreen's rain): the same sampling pass, half the eye's size.
+    bool half = false;
+    ComPtr<ID3D11Texture2D> halfCopy;
+    ComPtr<ID3D11RenderTargetView> halfRtv;
     bool clamp = false;
     int flatFrames = 0, frames = 0;
     GetDescFn cachedGetDesc = nullptr;  // d3d11's GetDesc as a texture's vtable names it, called directly (CSP-style)
@@ -317,7 +322,8 @@ struct Game {
              SUCCEEDED(d->CreatePixelShader(gm.data(), gm.size(), nullptr, &gammaPs)) &&
              SUCCEEDED(d->CreatePixelShader(sdp.data(), sdp.size(), nullptr, &scenePs)) &&
              SUCCEEDED(d->CreateSamplerState(&smp, &linear)) && SUCCEEDED(d->CreateBuffer(&kd, nullptr, &flatCb)) &&
-             target(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, rs, bright, &brightRtv);
+             target(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, rs, bright, &brightRtv) &&
+             target(W / 2, H / 2, DXGI_FORMAT_R32_FLOAT, 1, rs, halfCopy, &halfRtv);
         if (ok)
             sidePs = samplePs.Get();
 #elif SQVFR_AC_W0_CSP
@@ -414,6 +420,13 @@ struct Game {
             viewBack = viewBack && back == cspCopySrv.Get();
             if (back)
                 back->Release();
+            if (half && halfRtv) {
+                r = halfRtv.Get();
+                c->OMSetRenderTargets(1, &r, nullptr);
+                const D3D11_VIEWPORT hv = {0, 0, static_cast<float>(W / 2), static_cast<float>(H / 2), 0, 1};
+                c->RSSetViewports(1, &hv);
+                draw(samplePs.Get());
+            }
             c->PSSetShaderResources(0, 5, none);
             c->OMSetRenderTargets(2, mrt, dsv.Get());
             viewport();
@@ -763,6 +776,54 @@ int SIM_QVFR_TEST_MAIN() {
                   controlDiffer, squashed.size());
     check(controlDiffer > squashed.size() / 4, control_what);
 #if SQVFR_AC_W0_CSP == 4
+    // The same reader into a half-size target (Custom Shaders Patch 0.3.2's previous frame, the windscreen's rain): no
+    // candidate, its twin bound all the same: the plain run's picture; with ac_sample_scale=0, squeezed (the control).
+    {
+        std::vector<uint8_t> halves[3];
+        for (int pass = 0; pass < 3; ++pass) {  // 0 ac_widen=0 (the plain run), 1 widened, 2 ac_sample_scale=0
+            const size_t before = log_text().size();
+            WritePrivateProfileStringW(L"mod_ac", L"ac_widen", pass == 0 ? L"0" : L"1", ini.c_str());
+            WritePrivateProfileStringW(L"mod_ac", L"ac_sample_scale", pass == 2 ? L"0" : nullptr, ini.c_str());
+            a->d3d11_session(device.Get());
+            a->views_offered(W, H);
+            Game v;
+            v.d = device.Get();
+            v.c = context.Get();
+            v.W = W;
+            v.H = H;
+            v.half = true;
+            check(v.make() && widened(host, v.cspCopy.Get(), wc) == (pass != 0), "the half-size reader's game: targets");
+            for (int f = 0; f < 8; ++f) {
+                v.frame();
+                a->frame_end();
+            }
+            halves[pass] = v.read(v.halfCopy.Get());
+            a->session_destroyed();
+            const std::string l = log_text().substr(before);
+            const bool said = l.find("another reader of a widened texture: PS ") != std::string::npos;
+            check(said == (pass == 1), "the half-size reader: said when its twin draws it, only then");
+        }
+        WritePrivateProfileStringW(L"mod_ac", L"ac_sample_scale", nullptr, ini.c_str());
+        const auto depths = [](const std::vector<uint8_t>& px) {
+            std::vector<float> v(px.size() / 4);
+            std::memcpy(v.data(), px.data(), v.size() * 4);
+            return v;
+        };
+        const std::vector<float> plainHalf = depths(halves[0]);
+        size_t off[3] = {};  // texels over 0.01 off the plain run's (bilinear taps at another scale round differently)
+        for (int pass = 1; pass < 3; ++pass) {
+            const std::vector<float> h = depths(halves[pass]);
+            for (size_t i = 0; i < h.size() && i < plainHalf.size(); ++i)
+                off[pass] += std::abs(h[i] - plainHalf[i]) > 0.01f;
+        }
+        char halfWhat[256];
+        std::snprintf(halfWhat, sizeof(halfWhat),
+                      "the half-size reader: %zu of %zu texels off the plain run's; the control (ac_sample_scale=0): %zu off",
+                      off[1], plainHalf.size(), off[2]);
+        check(!plainHalf.empty() && halves[1].size() == halves[0].size() && halves[2].size() == halves[0].size() &&
+                  off[1] == 0 && off[2] > plainHalf.size() / 4,
+              halfWhat);
+    }
     // ac_sample_scale_fail=1 (the twin bound with scale 1, repairing nothing): squeezed with the twin, the stretch takes
     // over and is verified; then ac_sample_scale=0: 0.3.6's stretch alone (no twin, no "not read").
     for (int pass = 0; pass < 2; ++pass) {

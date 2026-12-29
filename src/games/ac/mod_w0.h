@@ -436,6 +436,16 @@ public:
     // A Rescaled / RescaleVerified candidate's draw (0.3.7): its pixel shader swapped for its sample-scale twin, each
     // widened source's row (asked / real) in the pixel slot's buffer (scaleCb_); put back in on_draw_after (restore).
     bool bind_scale_twin(ID3D11DeviceContext* context, ID3D11PixelShader* twin, const Candidate& c);
+    // A full-screen pass outside a candidate's shape (another target size, no eye, another viewport) that samples a widened
+    // multisampled texture through a Texture2D declaration (Custom Shaders Patch 0.3.2's half-size previous frame, read by
+    // the windscreen's rain): its sample-scale twin bound, not measured. Each kind said once a session.
+    void other_scale_reader(ID3D11DeviceContext* context, int32_t entry, uint32_t count, uint32_t instances);
+    struct OtherScaleSaid {
+        uint64_t ps = 0;
+        int eye = 0;
+        uint32_t w = 0, h = 0;
+    };
+    std::vector<OtherScaleSaid> otherScaleSaid_;
     void measure_after(ID3D11DeviceContext* context);
     bool make_measure_tools();
     void read_measures(ID3D11DeviceContext* context);

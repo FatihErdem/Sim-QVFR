@@ -327,6 +327,8 @@ void W0::on_draw(void* c, int32_t entry, uint32_t drawCount, uint32_t instances)
             stretch_candidates(context, entry, drawCount, instances);
         else
             depth_copy_fix(context, entry, drawCount, instances);
+        if (settings_.sampleScale && boundKind_ != BindKind::Scene)
+            other_scale_reader(context, entry, drawCount, instances);
     }
     if ((selfCheckPending_ || dustPending_) && !midDone_ && check_ == Check::None)
         mid_check_before(context, entry, drawCount, instances);
