@@ -1118,6 +1118,7 @@ public:
         ID3D11PixelShader* ps = nullptr;
         ID3D11PixelShader* twin = nullptr;
         ID3D11Buffer* cb[14] = {};  // W4's snapshots (not references: w4Cb_ owns them)
+        CbRanges cbRanges;          // the range each is bound with
         ID3D11SamplerState* samplers[16] = {};
         ID3D11ShaderResourceView* srvs[16] = {};
         int inputSlot = -1;
