@@ -6,7 +6,8 @@
 #include <cmath>
 #include <condition_variable>
 #include <mutex>
-#include <optional>
+#include <memory>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <utility>
@@ -25,20 +26,18 @@
 #include "probe/gpu_load.h"
 #include "probe/vram_census.h"
 #include "quad/osd.h"
+#include "quad/scene_window.h"
 #include "quad/session_graphics.h"
 #include "quad/session_stint.h"
 #include "xr.h"
 #include "layer/layer.h"
+#include "layer/report_queue.h"
 
 namespace simqvfr::layer {
 
 namespace {
 
-// The session record's stint (quad/session_stint.h), fed each report window: the window's frame intervals and slow
-// frames (report_pacing keeps them before it resets), and when the window began (the menu open in it drops it).
-SessionStint stint;
-std::vector<float> stintIntervals;
-uint64_t stintSlow = 0;
+// The first window of each session and windows containing a menu are excluded from its stint.
 int64_t stintWindowStart = 0;
 
 }  // namespace
@@ -95,13 +94,14 @@ struct PacingSnap {
     std::vector<float> interval;
     std::vector<float> wait;
     double periodMs = 0;
-    uint64_t slowFrames = 0;
+    uint64_t slowFrames = 0, nonScene = 0;
     XrDuration slowestNs = 0;
     uint64_t sessionSlowFrames = 0;
     uint64_t sessionFrames = 0;
 };
 
-double report_pacing_snap(PacingSnap& p) {
+double report_pacing_snap(const PacingSnap& p, SessionSummary& result) {
+    result = {};
     if (p.interval.empty())
         return 0;
     const auto at = [](std::vector<float> v, double q) {
@@ -136,50 +136,66 @@ double report_pacing_snap(PacingSnap& p) {
              static_cast<unsigned long long>(p.slowFrames), static_cast<double>(p.slowestNs) / 1e6,
              1e9 / static_cast<double>(p.slowestNs),
              100.0 * static_cast<double>(p.sessionSlowFrames) / static_cast<double>(p.sessionFrames));
-    stintIntervals = p.interval;
-    stintSlow = p.slowFrames;
-    summary.halfRatePercent = p.sessionFrames
-                                  ? 100.0 * static_cast<double>(p.sessionSlowFrames) / static_cast<double>(p.sessionFrames)
-                                  : 0;
-    summary.fps = mean > 0 ? 1000 / mean : 0;
-    summary.frameP50 = at(p.interval, 0.5);
-    summary.frameP90 = at(p.interval, 0.9);
-    summary.latePercent = 100.0 * static_cast<double>(periods[1] + periods[2] + periods[3]) /
-                          static_cast<double>(p.interval.size());
-    summary.periodMs = p.periodMs;
+    result.halfRatePercent =
+        p.sessionFrames ? 100.0 * static_cast<double>(p.sessionSlowFrames) / static_cast<double>(p.sessionFrames) : 0;
+    result.fps = mean > 0 ? 1000 / mean : 0;
+    result.frameP50 = at(p.interval, 0.5);
+    result.frameP90 = at(p.interval, 0.9);
+    result.latePercent =
+        100.0 * static_cast<double>(periods[1] + periods[2] + periods[3]) / static_cast<double>(p.interval.size());
+    result.periodMs = p.periodMs;
     return mean;
 }
 
-}  // namespace
-
-double report_pacing() {
+PacingSnap take_pacing() {
+    std::lock_guard guard(reportWaitMutex);
     PacingSnap snap;
     snap.interval.swap(pacing.interval);
     snap.wait.swap(pacing.wait);
     snap.periodMs = pacing.periodMs;
     snap.slowFrames = pacing.slowFrames;
+    snap.nonScene = pacing.scenes.take();
     snap.slowestNs = pacing.slowestNs;
     snap.sessionSlowFrames = pacing.sessionSlowFrames;
     snap.sessionFrames = pacing.sessionFrames;
     pacing.slowFrames = 0;
     pacing.slowestNs = 0;
-    return report_pacing_snap(snap);
+    return snap;
+}
+
+struct LoadSnap {
+    int gpuSamples = 0, cpuSamples = 0;
+    GpuLoad gpu;
+    CpuLoad threads;
+    CpuThreadWindow totals;
+    OsdSummary shown{};
+    bool visible = false;
+};
+
+LoadSnap take_load() {
+    LoadSnap load;
+    load.gpu = gpu_load_window(load.gpuSamples);
+    load.threads = cpu_load_window(load.cpuSamples, 1, &load.totals);
+    load.visible = osd_shown(load.shown);
+    return load;
 }
 
 // The load line, over the same 900 frames: the whole GPU's busy share (ACE's part) and so its time per frame
 // (`frameMs`: the mean interval), ACE's busiest thread and the render thread's share of a core, all ACE's
 // threads; and, with the overlay on, what it last showed.
-void report_load(double frameMs) {
-    int gpuSamples = 0, cpuSamples = 0;
-    const GpuLoad gpu = gpu_load_window(gpuSamples);
-    const CpuLoad threads = cpu_load_window(cpuSamples);
-    summary.gpuBusy = gpu.valid ? gpu.busy : -1;
-    summary.gpuMs = gpu.valid ? gpu.busy / 100 * frameMs : -1;
-    summary.cpuMs = threads.valid && threads.renderPercent >= 0 ? threads.renderPercent / 100 * frameMs : -1;
-    summary.cores = threads.valid ? threads.processPercent / 100 : -1;
+void report_load_snap(double frameMs, const LoadSnap& load, SessionSummary& result) {
+    const auto& gpu = load.gpu;
+    const auto& threads = load.threads;
+    result.threads.clear();
+    result.gpuBusy = gpu.valid ? gpu.busy : -1;
+    result.gpuMs = gpu.valid ? gpu.busy / 100 * frameMs : -1;
+    result.cpuMs = threads.valid && threads.renderPercent >= 0 ? threads.renderPercent / 100 * frameMs : -1;
+    result.cores = threads.valid ? threads.processPercent / 100 : -1;
+    result.threadMs = threads.valid ? threads.busiestPercent / 100 * frameMs : -1;
+    result.gpuGame = gpu.valid ? gpu.game : -1;
     if (!gpu.valid && !threads.valid)
         return;
-    char gpuText[192] = "GPU load unknown", cpuText[256] = "threads unknown", shown[256] = "";
+    char gpuText[192] = "GPU load unknown", cpuText[256] = "threads unknown", shown[512] = "";
     if (gpu.valid)
         std::snprintf(gpuText, sizeof(gpuText), "GPU %.0f%% busy (%ls engine; game %.0f%%): %.1f ms of GPU per game frame",
                       gpu.busy, gpu.engine.c_str(), gpu.game, gpu.busy / 100 * frameMs);
@@ -190,19 +206,23 @@ void report_load(double frameMs) {
                       threads.busiestPercent, threads.busiestThread, threads.busiestName.empty() ? "" : " \"",
                       threads.busiestName.c_str(), threads.busiestName.empty() ? "" : "\"", threads.renderPercent,
                       threads.processPercent, threads.threads);
-    OsdSummary s{};
-    if (osd_shown(s)) {
+    if (load.visible) {
+        const OsdSummary& s = load.shown;
         static const char* const kBounds[] = {"unknown", "neither", "CPU", "GPU", "pacing"};
-        std::snprintf(shown, sizeof(shown),
-                      "; overlay: CPU %.1f ms (%.0f%% headroom%s), GPU %.1f ms%s (%.0f%% headroom), limited by %s",
-                      s.cpuFrameMs, s.cpuHeadroom, s.cpuThreadOnPath ? "" : ", busiest thread off the frame's path",
-                      s.gpuMs, s.gpuWhole ? " all work" : "", s.gpuHeadroom, kBounds[static_cast<int>(s.bound)]);
+        // The rule that chose the word follows it in parentheses (osd_bound_reason; none for neither / unknown).
+        const std::string reason = osd_bound_reason(s);
+        std::snprintf(
+            shown, sizeof(shown),
+            "; overlay: CPU %.1f ms (%.0f%% headroom%s), GPU %.1f ms%s (%.0f%% headroom), limited by %s%s%s%s",
+            s.cpuFrameMs, s.cpuHeadroom, s.cpuThreadOnPath ? "" : ", busiest thread off the frame's path", s.gpuMs,
+            s.gpuWhole ? " all work" : "", s.gpuHeadroom, kBounds[static_cast<int>(s.bound)],
+            reason.empty() ? "" : " (", reason.c_str(), reason.empty() ? "" : ")");
     }
-    logf("views4 load: %s; %s%s (%d and %d samples)", gpuText, cpuText, shown, gpuSamples, cpuSamples);
+    logf("views4 load: %s; %s%s (%d and %d samples)", gpuText, cpuText, shown, load.gpuSamples, load.cpuSamples);
     // Every busy thread, not only the busiest: a share of one core each (a thread near 100% limits the frame
     // however idle the other cores are), by ACE's own thread names where it set them.
-    const std::vector<ThreadLoad> threadLoads = cpu_load_threads(8);
-    summary.threads = threadLoads;
+    const std::vector<ThreadLoad> threadLoads = cpu_load_threads(load.totals, 8);
+    result.threads = threadLoads;
     std::string list;
     for (const ThreadLoad& t : threadLoads) {
         if (t.percent < 5)
@@ -215,6 +235,16 @@ void report_load(double frameMs) {
     if (!list.empty())
         logf("views4 threads: %s (of one core each)", list.c_str());
     cpu_placement_report(threadLoads);  // where they ran and what Windows gave the process (read only)
+}
+
+}  // namespace
+
+double report_pacing() {
+    return report_pacing_snap(take_pacing(), summary);
+}
+
+void report_load(double frameMs) {
+    report_load_snap(frameMs, take_load(), summary);
 }
 
 // The game's adapter (any API), found once.
@@ -260,6 +290,11 @@ namespace {
 // allocations to system memory (a rise in "in system memory" while over budget) and pages them back when used.
 struct GpuWatch {
     uint64_t frames = 0;
+    // Last scheduled sample before the report. Keep its target sizes and allocation census together.
+    uint64_t sampleFrame = 0;
+    double usedMb = 0, budgetMb = 0, systemMb = 0;
+    int vramRender[2] = {}, vramOutput[2] = {};
+    VramCensus census;
     unsigned samples = 0, overBudget = 0;
     double localSum = 0, localMax = 0, budgetMin = 0, systemMax = 0, systemMin = 0;
     unsigned clockSamples = 0;
@@ -279,7 +314,7 @@ struct VramLatest {
 
 // The driver's clocks read on a thread of the watch's own, once a second: an NVAPI read took up to 10 ms on the game's
 // thread (a test run's log; a hitch every 300th frame, every 30th in framegen5-6). Its sums under `mutex`, taken by
-// report_gpu_watch; started at the first frame, stopped with the session (gpu_watch_stop).
+// take_clocks; started at the first frame, stopped with the session (gpu_watch_stop).
 struct ClockWatch {
     std::mutex mutex;
     std::condition_variable cv;
@@ -287,14 +322,9 @@ struct ClockWatch {
     bool quit = false;
     unsigned samples = 0, loadSamples = 0, graphicsMin = 0, graphicsMax = 0;
     double graphicsSum = 0, memorySum = 0, loadSum = 0, readMs = 0;
-    // A process ending without xrDestroySession: not joined under the loader lock, and never std::terminate.
-    ~ClockWatch() {
-        if (thread.joinable())
-            thread.detach();
-    }
-} clockWatch;
+};
 
-void clock_watch_run() {
+void clock_watch_run(ClockWatch& clockWatch) {
     std::unique_lock lock(clockWatch.mutex);
     while (!clockWatch.quit) {
         lock.unlock();
@@ -317,7 +347,7 @@ void clock_watch_run() {
                 ++c.loadSamples;
             }
         }
-        clockWatch.cv.wait_for(lock, std::chrono::seconds(1), [] { return clockWatch.quit; });
+        clockWatch.cv.wait_for(lock, std::chrono::seconds(1), [&] { return clockWatch.quit; });
     }
 }
 
@@ -340,124 +370,26 @@ struct ReportSnap {
     PacingSnap pacing;
     GpuWatch watch;
     bool menuOpen = false;
-    uint64_t stintGen = 0;
+    uint32_t stintGen = 0;
+    uint64_t windowGenerated = 0;
     bool qvfrMode = false;
     std::string layersBelowCopy;
-    int vramRender[2] = {};
-    int vramOutput[2] = {};
-    bool hasQuadDevice = false;
-    IDXGIAdapter3* adapter = nullptr;  // AddRef'd for the worker
-
-    ReportSnap() = default;
-    ~ReportSnap() {
-        if (adapter)
-            adapter->Release();
-    }
-    ReportSnap(const ReportSnap&) = delete;
-    ReportSnap& operator=(const ReportSnap&) = delete;
-    ReportSnap(ReportSnap&& o) noexcept
-        : msPerTick(o.msPerTick),
-          endFrameBelowForParts(o.endFrameBelowForParts),
-          partMenu(o.partMenu),
-          partOverlay(o.partOverlay),
-          partKeyboard(o.partKeyboard),
-          partControllers(o.partControllers),
-          partGazeLock(o.partGazeLock),
-          partActionSync(o.partActionSync),
-          partActionRead(o.partActionRead),
-          partOptimizer(o.partOptimizer),
-          partGameEnd(o.partGameEnd),
-          partQvfrEnd(o.partQvfrEnd),
-          partDlssEnd(o.partDlssEnd),
-          partMvrEnd(o.partMvrEnd),
-          partSubmit(o.partSubmit),
-          partAtlas(o.partAtlas),
-          partChain(o.partChain),
-          partCompose(o.partCompose),
-          partHelmet(o.partHelmet),
-          endFrame(o.endFrame),
-          locate(o.locate),
-          compose(o.compose),
-          pacing(std::move(o.pacing)),
-          watch(o.watch),
-          menuOpen(o.menuOpen),
-          stintGen(o.stintGen),
-          qvfrMode(o.qvfrMode),
-          layersBelowCopy(std::move(o.layersBelowCopy)),
-          hasQuadDevice(o.hasQuadDevice),
-          adapter(std::exchange(o.adapter, nullptr)) {
-        vramRender[0] = o.vramRender[0];
-        vramRender[1] = o.vramRender[1];
-        vramOutput[0] = o.vramOutput[0];
-        vramOutput[1] = o.vramOutput[1];
-    }
-    ReportSnap& operator=(ReportSnap&& o) noexcept {
-        if (this == &o)
-            return *this;
-        if (adapter)
-            adapter->Release();
-        msPerTick = o.msPerTick;
-        endFrameBelowForParts = o.endFrameBelowForParts;
-        partMenu = o.partMenu;
-        partOverlay = o.partOverlay;
-        partKeyboard = o.partKeyboard;
-        partControllers = o.partControllers;
-        partGazeLock = o.partGazeLock;
-        partActionSync = o.partActionSync;
-        partActionRead = o.partActionRead;
-        partOptimizer = o.partOptimizer;
-        partGameEnd = o.partGameEnd;
-        partQvfrEnd = o.partQvfrEnd;
-        partDlssEnd = o.partDlssEnd;
-        partMvrEnd = o.partMvrEnd;
-        partSubmit = o.partSubmit;
-        partAtlas = o.partAtlas;
-        partChain = o.partChain;
-        partCompose = o.partCompose;
-        partHelmet = o.partHelmet;
-        endFrame = o.endFrame;
-        locate = o.locate;
-        compose = o.compose;
-        pacing = std::move(o.pacing);
-        watch = o.watch;
-        menuOpen = o.menuOpen;
-        stintGen = o.stintGen;
-        qvfrMode = o.qvfrMode;
-        layersBelowCopy = std::move(o.layersBelowCopy);
-        vramRender[0] = o.vramRender[0];
-        vramRender[1] = o.vramRender[1];
-        vramOutput[0] = o.vramOutput[0];
-        vramOutput[1] = o.vramOutput[1];
-        hasQuadDevice = o.hasQuadDevice;
-        adapter = std::exchange(o.adapter, nullptr);
-        return *this;
-    }
+    LoadSnap load;
+    double gazeMs = -1;
+    SYSTEMTIME captured{};
+    std::wstring profile;
 };
 
-// Offloads the 900-frame report (thread enumeration, DXGI VRAM query, formatting and logging) off the render thread
-// so periodic reports do not cause a single-frame CPU hitch (#196).
-struct ReportWorker {
-    std::mutex mutex;
-    std::condition_variable cv;
-    std::thread thread;
-    bool quit = false;
-    std::optional<ReportSnap> pending;
-    ~ReportWorker() {
-        if (thread.joinable())
-            thread.detach();
-    }
-} reportWorker;
+void take_clocks(ClockWatch& c, GpuWatch& w) {
+    std::lock_guard guard(c.mutex);
+    w.clockSamples = c.samples, w.graphicsSum = c.graphicsSum, w.memorySum = c.memorySum;
+    w.graphicsMin = c.graphicsMin, w.graphicsMax = c.graphicsMax, w.loadSum = c.loadSum, w.loadSamples = c.loadSamples;
+    w.clockMs = c.readMs;
+    c.samples = c.loadSamples = c.graphicsMin = c.graphicsMax = 0;
+    c.graphicsSum = c.memorySum = c.loadSum = c.readMs = 0;
+}
 
-void report_gpu_watch_snap(GpuWatch& w) {
-    {  // the clocks' thread's sums since the last line
-        std::lock_guard guard(clockWatch.mutex);
-        ClockWatch& c = clockWatch;
-        w.clockSamples = c.samples, w.graphicsSum = c.graphicsSum, w.memorySum = c.memorySum;
-        w.graphicsMin = c.graphicsMin, w.graphicsMax = c.graphicsMax, w.loadSum = c.loadSum, w.loadSamples = c.loadSamples;
-        w.clockMs = c.readMs;
-        c.samples = c.loadSamples = c.graphicsMin = c.graphicsMax = 0;
-        c.graphicsSum = c.memorySum = c.loadSum = c.readMs = 0;
-    }
+void report_gpu_watch_snap(const GpuWatch& w) {
     if (w.samples)
         logf("gpu watch: the last 900 frames (every 30th sampled): video memory %.0f MB on average, %.0f at most, of a "
              "budget down to %.0f MB; over the budget in %u of %u samples; in system memory %.0f-%.0f MB (rising while "
@@ -472,24 +404,23 @@ void report_gpu_watch_snap(GpuWatch& w) {
              w.sampleMs, w.clockMs);
 }
 
-void report_vram_snap(const ReportSnap& snap) {
-    if (snap.vramOutput[0] <= 0 || !snap.hasQuadDevice) {  // no census (D3D11 games): this process's use alone
-        log_vram_with(snap.adapter, "the last 900 frames");
+void report_vram_snap(const GpuWatch& snap) {
+    if (!snap.sampleFrame) return;
+    const auto frame = static_cast<unsigned long long>(snap.sampleFrame);
+    if (snap.vramOutput[0] <= 0) {
+        logf("vram: sample frame %llu: %.0f MB used of a %.0f MB budget (%.0f%%), %.0f MB in system memory", frame,
+             snap.usedMb, snap.budgetMb, snap.budgetMb ? 100.0 * snap.usedMb / snap.budgetMb : 0.0, snap.systemMb);
         return;
     }
-    if (!snap.adapter)
-        return;
-    DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
-    if (FAILED(snap.adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory)))
-        return;
-    const VramCensus c = vram_census(snap.vramRender[0], snap.vramRender[1], snap.vramOutput[0], snap.vramOutput[1]);
+    const VramCensus& c = snap.census;
     constexpr double kMb = 1024.0 * 1024.0;
-    logf("vram: %.0f MB used of %.0f MB; render targets %.0f MB that follow the %dx%d render and %dx%d output "
-         "targets (%zu textures), %.0f MB other (%zu)",
-         memory.CurrentUsage / kMb, memory.Budget / kMb, c.scaledBytes / kMb, snap.vramRender[0], snap.vramRender[1],
-         snap.vramOutput[0], snap.vramOutput[1], c.scaledTextures, c.otherBytes / kMb, c.otherTextures);
-    ini_write_later([used = memory.CurrentUsage / kMb, budget = memory.Budget / kMb, scaled = c.scaledBytes / kMb,
-                     w = snap.vramOutput[0], h = snap.vramOutput[1]] {
+    logf(
+        "vram: sample frame %llu: %.0f MB used of %.0f MB; render targets %.0f MB that follow the %dx%d render "
+        "and %dx%d output targets (%zu textures), %.0f MB other (%zu)",
+        frame, snap.usedMb, snap.budgetMb, c.scaledBytes / kMb, snap.vramRender[0], snap.vramRender[1],
+        snap.vramOutput[0], snap.vramOutput[1], c.scaledTextures, c.otherBytes / kMb, c.otherTextures);
+    ini_write_later([used = snap.usedMb, budget = snap.budgetMb, scaled = c.scaledBytes / kMb, w = snap.vramOutput[0],
+                     h = snap.vramOutput[1]] {
         runtime_info(L"vram_used_mb", std::to_wstring(std::lround(used)));
         runtime_info(L"vram_budget_mb", std::to_wstring(std::lround(budget)));
         runtime_info(L"vram_scaled_mb", std::to_wstring(std::lround(scaled)));
@@ -497,14 +428,19 @@ void report_vram_snap(const ReportSnap& snap) {
     });
 }
 
-void write_session_summary_snap(double layerMs, const ReportSnap& snap) {
-    stint_key_init();
-    stint.add(snap.stintGen, snap.menuOpen,
-              {&stintIntervals, summary.periodMs, stintSlow, summary.cpuMs, summary.gpuMs, summary.gpuBusy, summary.cores});
-    if (summary.fps <= 0 || !stint.known())
-        return;  // nothing new for the record: the last stint's numbers stay
+// Only the worker updates its session's stint. Never rewrite the last good record for excluded windows.
+void write_session_summary_snap(double layerMs, const ReportSnap& snap, const SessionSummary& result,
+                                SessionStint& stint) {
+    const bool exclude = scene_window_excluded(snap.menuOpen, snap.pacing.nonScene);
+    stint.add(snap.stintGen, exclude,
+              {&snap.pacing.interval, result.periodMs, snap.pacing.slowFrames, result.cpuMs, result.gpuMs,
+               result.gpuBusy, result.cores, result.threadMs, snap.windowGenerated, result.gpuGame});
+    if (snap.pacing.nonScene > 0)
+        logf("views4 stint: window skipped (%llu measured frames without a QVFR scene)",
+             static_cast<unsigned long long>(snap.pacing.nonScene));
+    if (exclude || snap.pacing.interval.empty() || result.fps <= 0 || !stint.known()) return;
     const StintNumbers st = stint.numbers();
-    SessionSummary s = summary;
+    SessionSummary s = result;
     s.fps = st.fps;
     s.frameP50 = st.frameP50;
     s.frameP90 = st.frameP90;
@@ -514,11 +450,14 @@ void write_session_summary_snap(double layerMs, const ReportSnap& snap) {
     s.gpuMs = st.gpuMs;
     s.gpuBusy = st.gpuBusy;
     s.cores = st.cores;
-    const wchar_t* limited = s.gpuBusy >= 95                                ? L"GPU"
-                             : s.cpuMs >= 0 && s.cpuMs >= 0.9 * s.periodMs ? L"CPU (render thread)"
-                             : s.halfRatePercent >= 1                      ? L"Pacing (the runtime ran the game at half rate)"
-                             : s.latePercent > 5                           ? L"Pacing (frames late, neither saturated)"
-                                                                           : L"Neither (headroom)";
+    // What limits the frame (quad/session_stint.h session_limit): the GPU busy all the time, the render thread near
+    // its whole budget (the spinning Physics and eye-tracker threads are not counted: they look busy whatever limits
+    // the frame), the runtime's half rate, or late frames with the GPU's time past the budget and the CPU's.
+    const SessionLimit limit = session_limit(st);
+    const wchar_t* limited = session_limit_text(limit);
+    const std::string reason = session_limit_reason(st, limit);
+    logf("views4 session: stint %d limited by %ls%s%s%s", st.index, limited, reason.empty() ? "" : " (", reason.c_str(),
+         reason.empty() ? "" : ")");
     std::wstring threads;
     for (const ThreadLoad& t : s.threads) {
         if (t.percent < 5)
@@ -528,23 +467,17 @@ void write_session_summary_snap(double layerMs, const ReportSnap& snap) {
                      t.name.empty() ? (L"thread " + std::to_wstring(t.id)).c_str() : t.name.c_str(), t.percent);
         threads += item;
     }
-    SYSTEMTIME now;
-    GetLocalTime(&now);
+    const SYSTEMTIME& now = snap.captured;
     wchar_t time[32];
     swprintf_s(time, L"%04u-%02u-%02u %02u:%02u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute);
     const std::wstring mode = snap.qvfrMode ? L"QVFR" : L"Off (the game's own two views)";
-    double gazeMs = -1;
-    {
-        std::lock_guard guard(gazeThread.mutex);
-        if (gazeThread.lookups)
-            gazeMs = gazeThread.lookupMs / gazeThread.lookups;
-    }
+    const double gazeMs = snap.gazeMs;
     wchar_t log[MAX_PATH] = {};
     GetEnvironmentVariableW(L"SIM_QVFR_LOG", log, MAX_PATH);
-    const std::wstring profile = cpu_profile_last_report();
+    const std::wstring& profile = snap.profile;
     const std::wstring layers(snap.layersBelowCopy.begin(), snap.layersBelowCopy.end());
-    ini_write_later([s, st, limited = std::wstring(limited), threads, time = std::wstring(time), mode, gazeMs, layerMs,
-                     log = std::wstring(log), profile, layers] {
+    ini_write_later([s, st, limit, limited = std::wstring(limited), threads, time = std::wstring(time), mode, gazeMs,
+                     layerMs, log = std::wstring(log), profile, layers] {
         const auto number = [](double v, int digits) {
             if (v < 0)
                 return std::wstring();
@@ -566,6 +499,9 @@ void write_session_summary_snap(double layerMs, const ReportSnap& snap) {
         runtime_info(L"session_gpu_ms", number(s.gpuMs, 2));
         runtime_info(L"session_gpu_busy", number(s.gpuBusy, 0));
         runtime_info(L"session_cpu_cores", number(s.cores, 1));
+        runtime_info(L"session_budget_ms", number(st.budgetMs > 0 ? st.budgetMs : -1, 2));
+        runtime_info(L"session_gpu_need_ms", number(st.gpuNeedMs, 2));
+        runtime_info(L"session_gpu_late", limit == SessionLimit::GpuLate ? L"1" : L"0");
         runtime_info(L"session_limited", limited);
         runtime_info(L"session_threads", threads);
         runtime_info(L"session_gaze_ms", number(gazeMs, 3));
@@ -576,7 +512,7 @@ void write_session_summary_snap(double layerMs, const ReportSnap& snap) {
     });
 }
 
-void run_report(ReportSnap&& snap) {
+void run_report(const ReportSnap& snap, SessionStint& stint) {
     {
         const double frames = static_cast<double>(kCpuReportFrames);
         const auto ms = [&](uint64_t ticks) { return static_cast<double>(ticks) * snap.msPerTick / frames; };
@@ -616,45 +552,30 @@ void run_report(ReportSnap&& snap) {
     formatSpan(snap.compose, compose, sizeof(compose));
     logf("views4 cpu: ms per call over the last %llu frames: xrEndFrame %s; xrLocateViews %s; compose %s",
          static_cast<unsigned long long>(kCpuReportFrames), end, locate, compose);
-    const double frameMs = report_pacing_snap(snap.pacing);
-    gpu_frame_timer_report();  // its own samples: it logs while the overlay collects too
-    report_load(frameMs);
-    report_vram_snap(snap);
+    SessionSummary result;
+    const double frameMs = report_pacing_snap(snap.pacing, result);
+    report_load_snap(frameMs, snap.load, result);
+    report_vram_snap(snap.watch);
     report_gpu_watch_snap(snap.watch);
-    write_session_summary_snap(layerMs, snap);
-    gaze_thread_report(frameMs * kCpuReportFrames / 1000);
-    gaze_hold_report();
+    write_session_summary_snap(layerMs, snap, result, stint);
 }
 
-void report_worker_run() {
-    std::unique_lock lock(reportWorker.mutex);
-    for (;;) {
-        reportWorker.cv.wait(lock, [] { return reportWorker.quit || reportWorker.pending.has_value(); });
-        if (!reportWorker.pending.has_value()) {
-            if (reportWorker.quit)
-                break;
-            continue;
+// The session owns both threads. Keep the module loaded until they join. A process that omits xrDestroySession
+// must never join, detach or destroy state under the loader lock while the workers can still be using it.
+struct ReportSession {
+    HMODULE module = nullptr;
+    ClockWatch clocks;
+    FramegenTotals previousFramegen{};  // frame thread only, including excluded and dropped windows
+    SessionStint stint;
+    ReportQueue<ReportSnap, 4> queue{[this](ReportSnap&& snap) {
+        try {
+            run_report(snap, stint);
+        } catch (...) {
+            log_line("views4 report: worker failed to process a window");
         }
-        ReportSnap snap = std::move(*reportWorker.pending);
-        reportWorker.pending.reset();
-        lock.unlock();
-        run_report(std::move(snap));
-        lock.lock();
-    }
-}
-
-void report_worker_stop() {
-    {
-        std::lock_guard guard(reportWorker.mutex);
-        reportWorker.quit = true;
-        reportWorker.cv.notify_all();
-    }
-    if (reportWorker.thread.joinable())
-        reportWorker.thread.join();
-    std::lock_guard guard(reportWorker.mutex);
-    reportWorker.pending.reset();
-    reportWorker.quit = false;
-}
+    }};
+};
+ReportSession* reports = nullptr;
 
 }  // namespace
 
@@ -669,28 +590,50 @@ bool gpu_watch_vram_latest(double& usedMb, double& budgetMb, double& systemMb, d
     return true;
 }
 
-void gpu_watch_stop() {
-    report_worker_stop();
-    {
-        std::lock_guard guard(clockWatch.mutex);
-        clockWatch.quit = true;
-        clockWatch.cv.notify_all();
+void report_session_start() {
+    if (reports) return;
+    auto session = std::make_unique<ReportSession>();
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&reports),
+                            &session->module)) {
+        log_line("views4 report: module reference unavailable, background reporting disabled");
+        return;
     }
-    if (clockWatch.thread.joinable())
-        clockWatch.thread.join();
-    std::lock_guard guard(clockWatch.mutex);
-    clockWatch.quit = false;
+    reports = session.release();
+}
+
+void gpu_watch_stop() {
+    if (auto* session = std::exchange(reports, nullptr)) {
+        ClockWatch& watch = session->clocks;
+        {
+            std::lock_guard guard(watch.mutex);
+            watch.quit = true;
+        }
+        watch.cv.notify_one();
+        session->queue.stop();  // close before joining, with no probe or worker locks held
+        if (watch.thread.joinable()) watch.thread.join();
+        const HMODULE module = session->module;
+        delete session;
+        FreeLibrary(module);
+    }
+    if (vramAdapter) std::exchange(vramAdapter, nullptr)->Release();
+    gpuWatch = {};
+    vramLatest.tick.store(0, std::memory_order_relaxed);
+    stintWindowStart = 0;
+    std::lock_guard guard(reportWaitMutex);
+    pacing = {};
 }
 
 void gpu_watch_frame() {
     GpuWatch& w = gpuWatch;
-    if (!clockWatch.thread.joinable()) {  // the clocks' own thread (not on the game's)
-        std::lock_guard guard(clockWatch.mutex);
-        clockWatch.quit = false;
-        clockWatch.thread = std::thread(clock_watch_run);
+    if (reports && !reports->clocks.thread.joinable() && !w.frames) {
+        try {
+            reports->clocks.thread = std::thread(clock_watch_run, std::ref(reports->clocks));
+        } catch (...) {
+            log_line("gpu watch: unable to start the clock sampler");
+        }
     }
-    if (++w.frames % 30 != 0)
-        return;
+    constexpr uint64_t kSampleFrames = 30;
+    if (++w.frames % kSampleFrames != 0) return;
     const int64_t s0 = qpc_now();
     if (IDXGIAdapter3* adapter = vram_adapter()) {
         DXGI_QUERY_VIDEO_MEMORY_INFO local{}, system{};
@@ -698,6 +641,19 @@ void gpu_watch_frame() {
             adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &system);
             constexpr double kMb = 1024.0 * 1024.0;
             const double used = local.CurrentUsage / kMb, budget = local.Budget / kMb, sys = system.CurrentUsage / kMb;
+            // end_frame increments endFrames after this hook. Sample the census once per report,
+            // alongside the existing DXGI query even if session and report counters are offset.
+            if (cpu.realEndFrame && endFrames % kCpuReportFrames >= kCpuReportFrames - kSampleFrames) {
+                w.sampleFrame = endFrames + 1;
+                w.usedMb = used;
+                w.budgetMb = budget;
+                w.systemMb = sys;
+                if (quad.device) {
+                    game->qvfr_target_sizes(w.vramRender, w.vramOutput);
+                    if (w.vramOutput[0] > 0)
+                        w.census = vram_census(w.vramRender[0], w.vramRender[1], w.vramOutput[0], w.vramOutput[1]);
+                }
+            }
             w.localSum += used;
             w.localMax = std::max(w.localMax, used);
             w.budgetMin = w.samples ? std::min(w.budgetMin, budget) : budget;
@@ -753,44 +709,50 @@ void report_cpu_times() {
     snap.locate = takeSpan(cpu.locate, &cpu.locateBelow);
     snap.compose = takeSpan(cpu.compose, nullptr);
 
-    snap.pacing.interval.swap(pacing.interval);
-    snap.pacing.wait.swap(pacing.wait);
-    snap.pacing.periodMs = pacing.periodMs;
-    snap.pacing.slowFrames = pacing.slowFrames;
-    snap.pacing.slowestNs = pacing.slowestNs;
-    snap.pacing.sessionSlowFrames = pacing.sessionSlowFrames;
-    snap.pacing.sessionFrames = pacing.sessionFrames;
-    pacing.slowFrames = 0;
-    pacing.slowestNs = 0;
+    snap.pacing = take_pacing();
+    snap.load = take_load();
+    GetLocalTime(&snap.captured);
+    snap.profile = cpu_profile_last_report();
+    // Timer collection touches the graphics context. Reset the gaze counters in this same window too.
+    gpu_frame_timer_report();
+    {
+        std::lock_guard guard(gazeThread.mutex);
+        if (gazeThread.lookups) snap.gazeMs = gazeThread.lookupMs / gazeThread.lookups;
+    }
+    const auto& intervals = snap.pacing.interval;
+    const double mean = intervals.empty() ? 0
+                                          : std::accumulate(intervals.begin(), intervals.end(), 0.0) /
+                                                static_cast<double>(intervals.size());
+    gaze_thread_report(mean * kCpuReportFrames / 1000);
+    gaze_hold_report();
 
     snap.watch = gpuWatch;
+    if (reports) take_clocks(reports->clocks, snap.watch);
     const uint64_t watchFrames = gpuWatch.frames;
     gpuWatch = GpuWatch{};
     gpuWatch.frames = watchFrames;
 
     snap.menuOpen = stintWindowStart == 0 || menu.visible || menu.hideAt >= stintWindowStart;
     stintWindowStart = qpc_now();
+    stint_key_init();
     snap.stintGen = stintGeneration.load(std::memory_order_relaxed);
     snap.qvfrMode = experiment.views4 || experiment.ownQvfr;
     snap.layersBelowCopy = layersBelow;
 
-    game->qvfr_target_sizes(snap.vramRender, snap.vramOutput);
-    snap.hasQuadDevice = quad.device != nullptr;
-    if (IDXGIAdapter3* adapter = vram_adapter()) {
-        adapter->AddRef();
-        snap.adapter = adapter;
+    if (!reports) return;
+    const FramegenTotals fgNow = framegen_totals();
+    const auto& previous = reports->previousFramegen;
+    const auto since = [](uint64_t now, uint64_t before) { return now >= before ? now - before : 0; };
+    snap.windowGenerated =
+        stint_generated(since(fgNow.coreSlots, previous.coreSlots), since(fgNow.pacedGame, previous.pacedGame),
+                        since(fgNow.pacedShown, previous.pacedShown));
+    reports->previousFramegen = fgNow;
+    try {
+        if (!reports->queue.submit(std::move(snap)))
+            log_line("views4 report: worker queue full, dropping the newest 900-frame window");
+    } catch (...) {
+        log_line("views4 report: unable to queue the 900-frame window");
     }
-
-    if (!reportWorker.thread.joinable()) {
-        std::lock_guard guard(reportWorker.mutex);
-        reportWorker.quit = false;
-        reportWorker.thread = std::thread(report_worker_run);
-    }
-    {
-        std::lock_guard guard(reportWorker.mutex);
-        reportWorker.pending = std::move(snap);
-    }
-    reportWorker.cv.notify_one();
 }
 
 // A game in src/games, by its exe: anywhere else the layer passes through.
