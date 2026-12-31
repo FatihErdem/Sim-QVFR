@@ -480,8 +480,8 @@ void write_session_summary(double layerMs) {
     GetEnvironmentVariableW(L"SIM_QVFR_LOG", log, MAX_PATH);
     const std::wstring profile = cpu_profile_last_report();
     const std::wstring layers(layersBelow.begin(), layersBelow.end());
-    ini_write_later([s, st, limited = std::wstring(limited), threads, time = std::wstring(time), mode, gazeMs, layerMs,
-                     log = std::wstring(log), profile, layers] {
+    ini_write_later([s, st, limit, limited = std::wstring(limited), threads, time = std::wstring(time), mode, gazeMs,
+                     layerMs, log = std::wstring(log), profile, layers] {
         const auto number = [](double v, int digits) {
             if (v < 0)
                 return std::wstring();
@@ -505,6 +505,7 @@ void write_session_summary(double layerMs) {
         runtime_info(L"session_cpu_cores", number(s.cores, 1));
         runtime_info(L"session_budget_ms", number(st.budgetMs > 0 ? st.budgetMs : -1, 2));
         runtime_info(L"session_gpu_need_ms", number(st.gpuNeedMs, 2));
+        runtime_info(L"session_gpu_late", limit == SessionLimit::GpuLate ? L"1" : L"0");
         runtime_info(L"session_limited", limited);
         runtime_info(L"session_threads", threads);
         runtime_info(L"session_gaze_ms", number(gazeMs, 3));

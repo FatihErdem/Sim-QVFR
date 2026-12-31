@@ -506,6 +506,13 @@ int SIM_QVFR_TEST_MAIN() {
         check(titles(likely_causes(healthy, withNeed)).find(L"GPU needed 13.9 ms a frame") != std::wstring::npos &&
                   titles(likely_causes(healthy, gpuLate)).find(L"GPU needed 14.4 ms a frame") != std::wstring::npos,
               "causes: the GPU's need inside one budget when the layer gave it, its whole time otherwise");
+        withNeed.session.gpuBusy = 95;  // 94.6 percent rounded in the runtime record
+        withNeed.session.gpuLate = 1;
+        check(titles(likely_causes(healthy, withNeed)).find(L"GPU needed 13.9 ms a frame") != std::wstring::npos,
+              "causes: a rounded 95 percent cannot override the layer's GPU-late decision");
+        withNeed.session.gpuLate = 0;
+        check(titles(likely_causes(healthy, withNeed)).find(L"busy all the time") != std::wstring::npos,
+              "causes: an actual 95 percent retains the layer's saturation decision");
         RuntimeInfo halfRate = fine;
         halfRate.session.limited = L"Pacing (the runtime ran the game at half rate)";
         halfRate.session.halfRatePercent = 8;

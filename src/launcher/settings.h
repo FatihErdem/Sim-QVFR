@@ -300,6 +300,7 @@ struct SessionInfo {
     std::vector<std::pair<std::wstring, double>> threads;  // name, share of one core (percent), busiest first
     double budgetMs = -1;  // the game's frame budget the layer judged the session by (-1: an older layer)
     double gpuNeedMs = -1;  // what the GPU had to do inside one budget (the layer's GPU-late rule; -1: not known)
+    int gpuLate = -1;  // 1 for GPU over budget, 0 otherwise, -1 for records without a reason
     bool known() const { return fps > 0; }
 };
 

@@ -1108,7 +1108,9 @@ std::vector<Cause> likely_causes(const Settings& s, const RuntimeInfo& rt) {
                               : session.refreshHz > 0 ? 1000 / session.refreshHz
                                                       : -1;
         const double gpuNeed = session.gpuNeedMs > 0 ? session.gpuNeedMs : session.gpuMs;
-        if (session.gpuBusy >= 95 || gpuNeed < 0 || budget <= 0)
+        // Older records only have the rounded busy percentage. New ones carry the layer's exact decision.
+        const bool late = session.gpuLate < 0 ? session.gpuBusy < 95 : session.gpuLate == 1;
+        if (!late || gpuNeed < 0 || budget <= 0)
             add(I18N(L"The GPU was busy all the time ({percent}%)"), {{L"percent", percent(session.gpuBusy)}},
                 I18N(L"This is the GPU's limit. Lower the outer resolution or the focus density, or the game's "
                      L"graphics settings."));

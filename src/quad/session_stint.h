@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "gpu_need.h"
+#include "osd.h"
 
 namespace simqvfr {
 
@@ -35,6 +36,14 @@ struct StintWindow {
 // frames are two periods long on time.
 inline int stint_frames_shown(uint64_t generated, size_t gameFrames) {
     return gameFrames > 0 && generated * 2 >= gameFrames ? 2 : 1;
+}
+
+// The optimizer and the overlay sample different windows. Only use the optimizer's own frame counts here.
+inline void optimizer_cadence(OsdInput& in, uint64_t generated, double refreshHz) {
+    in.fgMultiplier = stint_frames_shown(generated, in.frames.size());
+    in.fgOwn = in.fgMultiplier == 2;
+    in.fg = in.fgOwn ? OsdFg::On : OsdFg::Off;
+    in.refreshMs = in.fgOwn && refreshHz > 0 ? 1000.0 / refreshHz : -1;
 }
 
 // A window's generated frames from the engines' counts over it: the core engine's slots, and the paced engine's
@@ -75,15 +84,21 @@ public:
         if (menuOpen || !w.interval || w.interval->empty())
             return;
         double sum = 0;
-        size_t late = 0;
-        // Late: past the refreshes a game frame has on time (one; two while frame generation makes the one between).
-        const int shown = stint_frames_shown(w.generated, w.interval->size());
+        size_t late = 0, doubleIntervals = 0;
         for (const float i : *w.interval) {
             sum += i;
-            if (w.periodMs > 0 && std::lround(i / w.periodMs) > shown)
-                ++late;
+            if (w.periodMs > 0) {
+                const long slots = std::lround(i / w.periodMs);
+                doubleIntervals += slots == 2;
+                late += slots > 2;
+            }
         }
+        // Automatic can switch within the window. Totals don't locate individual generated slots, so count
+        // at least the double intervals left uncovered even if every generated frame landed on one of them.
+        const size_t generated = static_cast<size_t>(std::min<uint64_t>(w.generated, w.interval->size()));
+        late += doubleIntervals - std::min(doubleIntervals, generated);
         const double n = static_cast<double>(w.interval->size());
+        const double budget = w.periodMs * (1 + static_cast<double>(generated) / n);
         frames_ += w.interval->size();
         ms_ += sum;
         late_ += late;
@@ -110,9 +125,9 @@ public:
         mean(busy_, w.gpuBusy);
         mean(cores_, w.cores);
         if (w.periodMs > 0)
-            mean(budget_, w.periodMs * shown);
+            mean(budget_, budget);
         mean(thread_, w.threadMs);
-        mean(need_, gpu_need_ms(w.gpuBusy, w.gpuGame, sum / n, w.periodMs * shown));
+        mean(need_, gpu_need_ms(w.gpuBusy, w.gpuGame, sum / n, budget));
     }
 
     // Whether it has numbers yet (a stint just begun, or the menu open the whole time: none).

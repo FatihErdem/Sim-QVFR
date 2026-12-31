@@ -800,6 +800,30 @@ int SIM_QVFR_TEST_MAIN() {
         plain.add(0, false, StintWindow{&twice, 11.111, 0, 12, 18, 80, 2, 10, 0});
         check(plain.numbers().latePercent == 100 && std::fabs(plain.numbers().budgetMs - 11.111) < 1e-6,
               "stint without generated frames: 22.2 ms frames late as before");
+        const std::vector<float> mixed{10, 10, 20, 20, 20, 30};
+        SessionStint transitioning;
+        transitioning.add(0, false, StintWindow{&mixed, 10, 0, 6, 10, 70, 2, 6, 2});
+        n = transitioning.numbers();
+        check(std::fabs(n.latePercent - 100.0 / 3) < 1e-6 && std::fabs(n.budgetMs - 40.0 / 3) < 1e-6,
+              "stint: two generated slots cover only two of three double intervals and never the triple interval");
+        SessionStint dropped;
+        dropped.add(0, false, StintWindow{&twice, 11.111, 0, 7, 15, 80, 2, 7, 899});
+        check(std::fabs(dropped.numbers().latePercent - 100.0 / 900) < 1e-6,
+              "stint: a missing generated frame still counts as a missed refresh in a 2x window");
+        OsdInput optimizer = steady(22.222, 7, 15);
+        optimizer.gpuBusyPercent = 80;
+        for (auto& frame : optimizer.frames)
+            frame.waitMs = 0;
+        optimizer_cadence(optimizer, stint_generated(0, 45, 90), 90);
+        const OsdSummary paced = osd_summary(optimizer);
+        check(std::fabs(paced.budgetMs - 2000.0 / 90) < 1e-6 && paced.bound == OsdBound::None,
+              "optimizer: paced 2x fits its two-refresh budget under 95 percent busy");
+        optimizer_cadence(optimizer, 0, 90);
+        check(osd_summary(optimizer).rule == OsdRule::GpuLate,
+              "optimizer: back at 1x the same work exceeds the budget");
+        optimizer_cadence(optimizer, 45, 0);
+        check(std::fabs(osd_summary(optimizer).budgetMs - 22.222) < 1e-6,
+              "optimizer: core 2x doubles the period when the display rate is unavailable");
         // The stint's GPU need: per window from its busy shares, mean interval and budget.
         const std::vector<float> late(900, 17.6f);
         SessionStint withShare, withoutShare, need2x;
