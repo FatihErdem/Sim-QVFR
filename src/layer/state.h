@@ -39,6 +39,7 @@
 #include "quad/menu_panel.h"
 #include "quad/osd.h"
 #include "quad/qvfr_optimizer.h"
+#include "quad/scene_window.h"
 #include "quad/session_graphics.h"
 #include "quad/settings_menu.h"
 #include "xr.h"
@@ -870,6 +871,7 @@ struct Pacing {
     // Frames the runtime gave a period half again or more beyond the steady one, and the longest: this report
     // window's, and the whole session's (with all its frames).
     uint64_t slowFrames = 0, sessionSlowFrames = 0, sessionFrames = 0;
+    SceneWindow scenes;  // only measured views4 submissions have scene evidence
     XrDuration slowestNs = 0;
 };
 

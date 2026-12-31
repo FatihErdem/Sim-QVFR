@@ -36,7 +36,7 @@ namespace {
 // frames (report_pacing keeps them before it resets), and when the window began (the menu open in it drops it).
 SessionStint stint;
 std::vector<float> stintIntervals;
-uint64_t stintSlow = 0;
+uint64_t stintSlow = 0, stintNonScene = 0;
 FramegenTotals stintFramegen;  // framegen_totals at the last window, for this window's differences
 int64_t stintWindowStart = 0;
 
@@ -89,8 +89,11 @@ XrDuration pacing_waited(XrDuration predicted) {
 }
 
 double report_pacing() {
-    if (pacing.interval.empty())
+    stintNonScene = pacing.scenes.take();
+    if (pacing.interval.empty()) {
+        stintIntervals.clear();
         return 0;
+    }
     const auto at = [](std::vector<float> v, double p) {
         if (v.empty())
             return 0.0;
@@ -423,18 +426,24 @@ void write_session_summary(double layerMs) {
     // The stint's numbers, not this window's: a window with the headset menu open in it (or the optimizer stepping)
     // is left out, and a settings change starts a new stint (live_reload's generation).
     const bool menuOpen = stintWindowStart == 0 || menu.visible || menu.hideAt >= stintWindowStart;
+    const bool exclude = scene_window_excluded(menuOpen, stintNonScene);
     stintWindowStart = qpc_now();
     stint_key_init();
-    // Every call, before the early return below: the next window's differences start here.
+    // Every call, including excluded windows: the next window's differences start here.
     const FramegenTotals fgNow = framegen_totals();
     const auto since = [](uint64_t now, uint64_t before) { return now >= before ? now - before : 0; };
     const uint64_t windowGenerated = stint_generated(since(fgNow.coreSlots, stintFramegen.coreSlots),
                                                      since(fgNow.pacedGame, stintFramegen.pacedGame),
                                                      since(fgNow.pacedShown, stintFramegen.pacedShown));
     stintFramegen = fgNow;
-    stint.add(stintGeneration.load(std::memory_order_relaxed), menuOpen,
+    stint.add(stintGeneration.load(std::memory_order_relaxed), exclude,
               {&stintIntervals, summary.periodMs, stintSlow, summary.cpuMs, summary.gpuMs, summary.gpuBusy,
                summary.cores, summary.threadMs, windowGenerated, summary.gpuGame});
+    if (stintNonScene > 0)
+        logf("views4 stint: window skipped (%llu measured frames without a QVFR scene)",
+             static_cast<unsigned long long>(stintNonScene));
+    if (exclude || stintIntervals.empty())
+        return;  // keep the previous record intact, including its threads and timestamp
     if (summary.fps <= 0 || !stint.known())
         return;  // nothing new for the record: the last stint's numbers stay
     const StintNumbers st = stint.numbers();

@@ -11,6 +11,7 @@
 #include <windows.h>
 
 #include "quad/osd.h"
+#include "quad/scene_window.h"
 #include "quad/session_stint.h"
 #include "test_util.h"
 
@@ -665,6 +666,54 @@ int SIM_QVFR_TEST_MAIN() {
               "menu line: over the budget, in red");
         s.fps = 0;
         check(osd_menu_line(s, bad).empty(), "menu line: nothing before the overlay has frames");
+    }
+    {  // Only a measured views4 submission can exclude a window. Other reporting paths keep their stints.
+        SceneWindow window;
+        SessionStint st;
+        const std::vector<float> fast(900, 10), slow(900, 30);
+        int published = 0;
+        const auto report = [&](const std::vector<float>& frames, bool menuOpen = false) {
+            const uint64_t skipped = window.take();
+            const bool exclude = scene_window_excluded(menuOpen, skipped);
+            st.add(0, exclude, StintWindow{&frames, 10});
+            if (!exclude && st.known())
+                ++published;
+            return skipped;
+        };
+        check(report(fast) == 0 && st.known(), "scene: an unsupported submission path retains baseline reporting");
+        window.submit(true, SceneEvidence::Present);
+        check(report(slow, true) == 0 && published == 1 && st.numbers().seconds == 9,
+              "scene: the headset menu alone preserves the last record even with valid projections");
+        for (int i = 0; i < 900; ++i)
+            window.submit(true, SceneEvidence::Absent);
+        check(report(slow) == 900 && st.numbers().seconds == 9, "scene: loading is left out of the stint");
+        for (int i = 0; i < 899; ++i)
+            window.submit(true, SceneEvidence::Present);
+        window.submit(true, scene_record(true, true));
+        check(report(slow) == 1 && st.numbers().seconds == 9, "scene: one eyes-only transition drops the window");
+        window.submit(false, SceneEvidence::Absent);
+        window.submit(true, scene_record(false, false));
+        window.submit(true, scene_record(true, false));
+        check(report(fast) == 0 && st.numbers().seconds == 18, "scene: a clean window recovers after the transition");
+        const float atlas[4][4] = {{0, 0, .5f, .5f}, {.5f, 0, .5f, .5f},
+                                    {0, .5f, .5f, .5f}, {.5f, .5f, .5f, .5f}};
+        const float menu[4][4] = {{0, 0, .5f, 1}, {.5f, 0, .5f, 1},
+                                   {.1f, .2f, .3f, .6f}, {.6f, .2f, .3f, .6f}};
+        const float unknown[4][4] = {};
+        check(scene_atlas(atlas) == SceneEvidence::Present && scene_atlas(menu) == SceneEvidence::Absent &&
+                  scene_atlas(unknown) == SceneEvidence::Unknown,
+              "scene: separate focus cells vs menu crops of the eyes, keeping unknown layouts eligible");
+        SceneFrame fallback;
+        fallback.observe(SceneEvidence::Absent);
+        check(fallback.evidence == SceneEvidence::Absent, "scene: fixed-output eyes or a repeated image alone");
+        fallback.observe(SceneEvidence::Unknown);
+        window.submit(true, fallback.evidence);
+        check(report(fast) == 0 && published == 3 && st.numbers().seconds == 27,
+              "scene: an unfamiliar stereo layout keeps the window eligible");
+        fallback.observe(scene_record(true, false));
+        fallback.observe(SceneEvidence::Absent);
+        check(fallback.evidence == SceneEvidence::Present,
+              "scene: a valid stereo fallback counts even beside other projections");
     }
     {  // The session record's stint: whole stints, the menu's windows left out, a settings change a new one
         SessionStint st;
