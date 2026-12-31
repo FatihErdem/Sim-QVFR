@@ -426,12 +426,6 @@ struct Game {
             g->c->PSSetConstantBuffers(10, 1, &b);
             return;
         }
-        if (!ring) {
-            const D3D11_BUFFER_DESC rd = {4096, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE,
-                                          0, 0};
-            g->d->CreateBuffer(&rd, nullptr, &ring);
-            g->c->QueryInterface(IID_PPV_ARGS(&c1));
-        }
         const UINT first = which ? 64 : 32, num = 16;
         std::vector<float> all(1024, 7.0f);
         std::memcpy(&all[first * 4], v, sizeof(v));
@@ -443,6 +437,13 @@ struct Game {
     ComPtr<ID3D11BlendState> a2cBlend;
     bool make() {
         ID3D11Device* d = g->d;
+        if (cbRanges) {
+            const D3D11_BUFFER_DESC rd = {
+                4096, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+            if (FAILED(g->c->QueryInterface(IID_PPV_ARGS(&c1))) || !c1 ||
+                FAILED(d->CreateBuffer(&rd, nullptr, &ring)) || !ring)
+                return false;
+        }
         const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         bool ok = g->texture(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 4, rs, scene) &&
                   g->texture(W, H, DXGI_FORMAT_R32_TYPELESS, 4, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE, depth) &&
@@ -1269,10 +1270,13 @@ int SIM_QVFR_TEST_MAIN() {
         Game gx;
         gx.cbRanges = true;
         composed = refused = 0;
-        check(session(gx), "the constant buffer ranges' session: its targets");
-        run(gx, 160);
+        const bool ready = session(gx);
+        check(ready, "the constant buffer ranges' session: Context1, buffer and targets");
+        if (ready) run(gx, 160);
         a->session_destroyed();
-        const std::string logx = log_text().substr(logStartX);
+        const auto whole = log_text();
+        check(whole.size() > logStartX, "constant buffer ranges: a fresh session log");
+        const std::string logx = whole.size() > logStartX ? whole.substr(logStartX) : std::string();
         std::printf("%s\n%s\n%s\n", line_of(logx, "W4 chain (session").c_str(),
                     line_of(logx, "W4 replay check (frame").c_str(), line_of(logx, "resolve draw recorded").c_str());
         check(has(logx, "(bytes 512+256 of 4096)"), "constant buffer ranges: the resolve's range said");

@@ -387,8 +387,11 @@ void W0::stretch_candidates(ID3D11DeviceContext* context, int32_t entry, uint32_
 }
 
 void W0::other_scale_reader(ID3D11DeviceContext* context, int32_t entry, uint32_t count, uint32_t instances) {
-    if ((count != 3 && count != 4 && count != 6) || candidate_shape(entry, count, instances))
-        return;  // (a candidate is measured and judged by stretch_candidates)
+    if ((entry != SQVFR_D3D11_DRAW && entry != SQVFR_D3D11_DRAW_INDEXED) || (count != 3 && count != 4 && count != 6) ||
+        !boundRtv_ || !singleColourOnly_ || boundSamples_ != 1 || !boundW_ || !boundH_ || lastVpCount_ != 1 ||
+        lastVp_[0] != 0 || lastVp_[1] != 0 || lastVp_[2] != static_cast<float>(boundW_) ||
+        lastVp_[3] != static_cast<float>(boundH_) || candidate_shape(entry, count, instances))
+        return;  // Leave measured candidates, partial viewports and instanced or geometry passes alone.
     ID3D11PixelShader* ps = nullptr;
     context->PSGetShader(&ps, nullptr, nullptr);
     if (!ps)
@@ -398,7 +401,7 @@ void W0::other_scale_reader(ID3D11DeviceContext* context, int32_t entry, uint32_
     if (!psi.scaleTwin || psi.marked)
         return;
     Candidate k;
-    for (uint32_t slot = 0; slot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT && k.nSources < 4; ++slot) {
+    for (uint32_t slot = 0; slot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++slot) {
         if (((psi.scaleRegisters[slot / 32] >> (slot % 32)) & 1) == 0)
             continue;
         ID3D11ShaderResourceView* srv = nullptr;
@@ -410,8 +413,14 @@ void W0::other_scale_reader(ID3D11DeviceContext* context, int32_t entry, uint32_
         ID3D11Resource* res = nullptr;
         srv->GetResource(&res);
         const Widened w = widened_of(res);
-        if (w.widened && sd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMS)
+        if (w.widened && sd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMS) {
+            if (k.nSources == 4 || boundW_ != w.askedW / 2 || boundH_ != w.askedH / 2) {
+                let_go(res);
+                let_go(srv);
+                return;  // Never correct only part of a draw.
+            }
             k.sources[k.nSources++] = {slot, res, w, static_cast<uint32_t>(sd.Format), one_channel(sd.Format)};
+        }
         let_go(res);  // compared only from here (the view holds it while bound)
         let_go(srv);
     }

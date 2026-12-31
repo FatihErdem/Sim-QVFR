@@ -409,6 +409,7 @@ public:
     void dims_check(ID3D11DeviceContext* context);
     void unseen_reader(ID3D11DeviceContext* context, ID3D11PixelShader* ps);
     void note_writes(uint32_t count, void* const* rtvs, void* dsv);
+    void save_pixel_slot(ID3D11DeviceContext* context);
     void restore(ID3D11DeviceContext* context);
     void restore_unseen(ID3D11DeviceContext* context);
     std::string pass_kind() const;
@@ -436,7 +437,7 @@ public:
     // A Rescaled / RescaleVerified candidate's draw (0.3.7): its pixel shader swapped for its sample-scale twin, each
     // widened source's row (asked / real) in the pixel slot's buffer (scaleCb_); put back in on_draw_after (restore).
     bool bind_scale_twin(ID3D11DeviceContext* context, ID3D11PixelShader* twin, const Candidate& c);
-    // A full-screen pass outside a candidate's shape (another target size, no eye, another viewport) that samples a widened
+    // A full-screen pass into a single half-size target outside the measured candidates that samples a widened
     // multisampled texture through a Texture2D declaration (Custom Shaders Patch 0.3.2's half-size previous frame, read by
     // the windscreen's rain): its sample-scale twin bound, not measured. Each kind said once a session.
     void other_scale_reader(ID3D11DeviceContext* context, int32_t entry, uint32_t count, uint32_t instances);
@@ -517,6 +518,7 @@ public:
     Tracker tracker_;
     BindKind boundKind_ = BindKind::None;
     void* boundRtv_ = nullptr;
+    bool singleColourOnly_ = false;
     void* boundResource_ = nullptr;
     uint32_t boundFormat_ = 0, boundSamples_ = 0, boundW_ = 0, boundH_ = 0;
     bool drawnSinceBind_ = false;
@@ -537,6 +539,7 @@ public:
     ID3D11ClassInstance* prevInstances_[16] = {};
     uint32_t prevInstanceCount_ = 0;
     ID3D11Buffer* prevCb_ = nullptr;
+    uint32_t prevCbFirst_ = 0, prevCbCount_ = 0;
     ID3D11Buffer* dimsCb_ = nullptr;
     std::vector<uint8_t> dimsUploaded_;
     ID3D11ShaderResourceView* swapDepthSrv_ = nullptr;  // the widened depth the swapped draw reads (self-check)
