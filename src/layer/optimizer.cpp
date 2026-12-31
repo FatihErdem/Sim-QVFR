@@ -262,28 +262,9 @@ void frame_capture_poll() {
     }
 }
 
-void cpu_profile_poll() {
-    if (!experiment.cpuProfile)
-        return;
-    const bool running = cpu_profile_running();
-    if (profileNotice.wasRunning && !running)
-        profile_notice(lang::tr(L"CPU capture done: the report is in the logs folder"), 5000);
-    profileNotice.wasRunning = running;
-    if (profileNotice.until && qpc_now() >= profileNotice.until) {
-        profileNotice.until = 0;
-        menu.model.notice.clear();
-        menu.dirty = true;
-    }
-    const bool held = hotkey_held(HotkeyAction::CpuCapture);
-    const bool pressed = held && !cpuProfileHotkeyHeld;
-    cpuProfileHotkeyHeld = held;
-    // cpu_profile_frame=0 is no capture by itself, not one at the session's first frame.
-    if (!pressed && (experiment.cpuProfileFrame == 0 || endFrames != experiment.cpuProfileFrame))
-        return;
-    if (cpu_profile_running()) {
-        log_line("cpu profile: a capture is running already");
-        return;
-    }
+namespace {
+
+void start_cpu_profile_now() {
     // The render thread (this one), ACE's game and physics threads by name (busy or not at this moment: a
     // capture started on a loading screen still gets them), then the busiest others.
     CpuProfileRequest request;
@@ -299,11 +280,49 @@ void cpu_profile_poll() {
             request.threads.push_back(all[i].id);
             ++added;
         }
-    if (cpu_profile_start(request)) {
-        profileNotice.wasRunning = true;
-        profile_notice(lang::trf(L"CPU capture: {seconds} s, keep driving",
-                                  {{L"seconds", std::to_wstring(experiment.cpuProfileSeconds)}}),
-                       4000);
+    profileNotice.wasRunning = cpu_profile_start(request);
+}
+
+}  // namespace
+
+void cpu_profile_poll() {
+    if (!experiment.cpuProfile)
+        return;
+    const bool running = cpu_profile_running();
+    if (profileNotice.wasRunning && !running)
+        profile_notice(lang::tr(L"CPU capture done: the report is in the logs folder"), 5000);
+    profileNotice.wasRunning = running;
+    if (profileNotice.until && qpc_now() >= profileNotice.until) {
+        profileNotice.until = 0;
+        menu.model.notice.clear();
+        menu.dirty = true;
+    }
+    const bool held = hotkey_held(HotkeyAction::CpuCapture);
+    const bool pressed = held && !cpuProfileHotkeyHeld;
+    cpuProfileHotkeyHeld = held;
+    switch (profileNotice.capture.poll(endFrames, experiment.cpuProfileFrame, pressed, running, experiment.views4,
+                                       menu.visible)) {
+        case CpuCaptureAction::Idle:
+            return;
+        case CpuCaptureAction::Busy:
+            log_line("cpu profile: a capture is running already");
+            return;
+        case CpuCaptureAction::Notify:
+            log_line("cpu profile: hotkey capture waiting for the settings menu to close");
+            profile_notice(lang::trf(L"CPU capture: {seconds} s, keep driving",
+                                     {{L"seconds", std::to_wstring(experiment.cpuProfileSeconds)}}),
+                           2500);
+            return;
+        case CpuCaptureAction::Start:
+            // A scheduled capture can overtake a pending hotkey. Hide our own notice, never a menu the user extended.
+            if (profileNotice.until) {
+                if (menu.hideAt == profileNotice.until) menu.visible = false;
+                menu.model.notice.clear();
+                menu.dirty = true;
+                profileNotice.until = 0;
+            }
+            start_cpu_profile_now();
+            return;
     }
 }
 
