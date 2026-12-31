@@ -508,7 +508,23 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
     return r;
 }
 
+namespace {
+
+// endFrames is process-wide and can be unchanged across a session restart.
+void cancel_pending_profile() {
+    if (profileNotice.capture.cancel())
+        log_line("cpu profile: session ended before the pending capture started, request cancelled");
+    if (profileNotice.until) {
+        menu.model.notice.clear();
+        menu.dirty = true;
+    }
+    profileNotice = {};
+}
+
+}  // namespace
+
 XrResult XRAPI_CALL layerDestroySession(XrSession session) {
+    cancel_pending_profile();
     size_sweep_session_end();  // ([experiment] size_sweep: no swept step kept past the session)
     deferred_destroys_flush("before the session goes");
     deferred_destroys_frame_thread(0);
@@ -713,6 +729,7 @@ XrResult XRAPI_CALL layerEndSession(XrSession session) {
         log_line("turbo: a pending wait joined at xrEndSession");
     framegen_session_ended(session);  // an early wait in flight finishes before the session ends
     const XrResult r = next.EndSession(session);
+    if (XR_SUCCEEDED(r)) cancel_pending_profile();
     if (XR_SUCCEEDED(r) && session == hangWatchSession.load())
         hang_watch_stand_down("xrEndSession");  // after the call: one stuck in the runtime is still a hang
     return r;

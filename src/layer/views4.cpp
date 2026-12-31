@@ -888,11 +888,14 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
     std::vector<std::vector<XrCompositionLayerProjectionView>> views;
     projections.reserve(info->layerCount);
     views.reserve(info->layerCount);
-    bool hasQvfrFrame = false;
+    const bool measured = cpu.realEndFrame && cpu.msPerTick > 0 && (experiment.views4 || experiment.measure);
+    SceneFrame scene;
     for (uint32_t i = 0; i < info->layerCount; ++i) {
         if (layers[i]->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION)
             continue;
         const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(layers[i]);
+        if (proj->viewCount != 2 && proj->viewCount != 0)
+            scene.observe(SceneEvidence::Unknown);
         if (views4_outline_on() && proj->viewCount > 0) {
             std::lock_guard guard(v4outline.mutex);
             if (!v4outline.chain)
@@ -905,7 +908,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                 // focus_layer (replay_focus_layer): the periphery out of ACE's own image (its live region, over the FOV it
                 // rendered), the focus views a layer of their own over it, each with the eye's pose and the box's FOV.
                 quad.v4Layered = false;
-                hasQvfrFrame = true;
+                scene.observe(SceneEvidence::Present);
                 for (uint32_t v = 0; v < 2; ++v) {
                     if (quad.layerPeripheryOwn)  // focus_layer_periphery_upscale: our enlarged copy
                         copy[v].subImage.swapchain = quad.upChain;
@@ -949,7 +952,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
             if (quad.v4Composed && proj->views[0].subImage.swapchain == quad.appChain) {
                 // The composed output (at its density's size), with ACE's own pose and FOV for each eye.
                 quad.v4Composed = false;
-                hasQvfrFrame = true;
+                scene.observe(SceneEvidence::Present);
                 quad.fgSubmitted = quad.fgLast;  // frame generation: this frame's image (framegen_d3d12/)
                 quad.fgSubmittedFrame = endFrames;
                 for (uint32_t v = 0; v < 2; ++v) {
@@ -991,6 +994,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
         }
         if (experiment.replayCompose)
             continue;  // the API-level path: not composed this frame (no focus image yet): ACE's eyes as they are
+        SceneEvidence composedScene = SceneEvidence::Absent;
         // Separate views (qvfr_separate_views, LMU): each eye an image of its own, whole; composed from the adapter's atlas,
         // or (no four views this frame: menus, loading) submitted as it is. None of the shared-target rects below apply.
         if (experiment.views4ComposeD3D11 && proj->viewCount == 2 && game->qvfr_separate_views()) {
@@ -1002,11 +1006,11 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                 // would take the compositor's passes for its own).
                 const context_hooks::Bypass ours;
                 composed = v4d3d11_compose(session, proj, copy, focusAfter < 0 ? &focusViews : nullptr, &layered,
-                                           info->displayTime);
+                                           info->displayTime, measured ? &composedScene : nullptr);
             }
             d3d11_compose_timer_end();
             if (composed) {
-                hasQvfrFrame = true;
+                scene.observe(composedScene);
                 // A quad view session (native_quad.cpp): the focus views are this layer's views 2-3, which the runtime
                 // composes itself (frames without them get copies of the eyes there, at the layer's bottom edge).
                 const bool quadViews = layered && nativeQuad.active;
@@ -1064,7 +1068,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
             continue;
         }
         Views4Frame latest{};
-        game->qvfr_latest_frame(latest);  // the rendered sizes (live resolution)
+        const bool recorded = game->qvfr_latest_frame(latest);  // the rendered sizes (live resolution)
         // The game drew only its eyes this frame, each over its whole half (X-Plane's menu): submitted as it is.
         if (latest.eyesOnly) {
             if (!v4EyesOnlyLogged) {
@@ -1078,8 +1082,10 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
         bool gameLayout = true;
         for (uint32_t v = 0; v < proj->viewCount; ++v)
             gameLayout &= copy[v].subImage.imageRect.offset.x == static_cast<int32_t>(v) * copy[v].subImage.imageRect.extent.width;
-        if (!gameLayout)
+        if (!gameLayout) {
+            scene.observe(SceneEvidence::Unknown);
             continue;
+        }
         if (proj->viewCount == 2 && game->qvfr_eye_columns() && game->qvfr_wants_game_image())
             v4d3d11_game_image(proj, layout);
         bool composedColumns = false, layeredColumns = false;
@@ -1088,11 +1094,11 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
             // focus_layer: the periphery as the game's eye views (their regions of its image), the focus views a layer
             // of their own over them; nothing composed at the output's size (v4d3d11_compose, v4d3d11_layered).
             composedColumns = v4d3d11_compose(session, proj, copy, focusAfter < 0 ? &focusViews : nullptr,
-                                              &layeredColumns, info->displayTime);
+                                              &layeredColumns, info->displayTime, measured ? &composedScene : nullptr);
             d3d11_compose_timer_end();
         }
         if (composedColumns) {
-            hasQvfrFrame = true;
+            scene.observe(composedScene);
             projections.push_back(*proj);
             projections.back().views = copy.data();
             layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projections.back());
@@ -1133,14 +1139,13 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
                 logf("views4: projection view %u submitted as rect=%d,%d %dx%d", v, rect.offset.x, rect.offset.y,
                      rect.extent.width, rect.extent.height);
         }
-        hasQvfrFrame = true;
+        if (proj->viewCount == 2)
+            scene.observe(scene_record(recorded, latest.eyesOnly));
         views4RectsLogged = true;
         projections.push_back(*proj);
         projections.back().views = copy.data();
         layers[i] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projections.back());
     }
-    if (!hasQvfrFrame)
-        ++pacing.nonSceneFrames;
     for (int b = helmetCount - 1; b >= 0; --b)  // over the scene, under the overlay and the menu
         layers.insert(layers.begin() + helmetAfter + 1, reinterpret_cast<const XrCompositionLayerBaseHeader*>(&helmetLayers[b]));
     // Inserted after the helmet's, so they land directly over the periphery, under them.
@@ -1156,6 +1161,7 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
     // Frame generation (layer/framegen.h): what goes to the runtime kept, to fill the slot after it.
     const bool kept = framegen_keep(&submitted);
     const XrResult r = next.EndFrame(session, &submitted);
+    pacing.scenes.submit(measured, XR_SUCCEEDED(r) ? scene.evidence : SceneEvidence::Absent);
     framegen_real_ended(r, submitted.displayTime, kept);
     return r;
 }
