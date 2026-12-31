@@ -22,6 +22,7 @@
 
 #include "games/adapter.h"
 #include "input/hotkeys.h"
+#include "layer/cpu_capture_gate.h"
 #include "probe/cpu_load.h"
 #include "quad/car_lighting.h"
 #include "quad/color_grade.h"
@@ -1105,6 +1106,7 @@ struct Notice {
 // The capture's start and end in the headset: the settings menu's panel shows for a few seconds with a line
 // under its title (with QVFR; with mode=off only the log says).
 struct ProfileNotice {
+    CpuCaptureGate capture;
     int64_t until = 0;
     bool wasRunning = false;
 };
